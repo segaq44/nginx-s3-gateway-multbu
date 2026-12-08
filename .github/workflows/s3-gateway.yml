@@ -189,32 +189,24 @@ jobs:
         run: echo "date=$(date +'%Y%m%d')" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Get secrets from Azure
-        uses: nginx/ci-self-hosted/.github/actions/get-from-vault@5c3e1f8b51f66a851fdba80f70e19cf966199730
-        with:
-          client-id: ${{ secrets.SYSENG_CLIENT_ID }}
-          tenant-id: ${{ secrets.SYSENG_TENANT_ID }}
-          vault-name: ${{ secrets.SYSENG_VAULT_NAME }}
-          secret-names: "docker-username, docker-github-syseng-rw-token"
-          env-names: "DOCKER_HUB_USERNAME, DOCKER_HUB_RW_TOKEN"
-
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: 9830d11e-91eb-4ddb-babb-9badee0db80b
         with:
-          username: ${{ env.DOCKER_HUB_USERNAME }}
-          password: ${{ env.DOCKER_HUB_RW_TOKEN }}
+          username: nginx
 
       # provenance: false keeps the pushed reference a plain manifest list.
       # With attestations attached, the index also carries provenance
@@ -222,7 +214,7 @@ jobs:
       # unprivileged builds cannot resolve.
       - name: Build and push image [oss]
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           file: Dockerfile.oss
           context: .
@@ -232,8 +224,25 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway:latest-${{ steps.date.outputs.date }}
             ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway:latest
-            nginxinc/nginx-s3-gateway:latest-${{ steps.date.outputs.date }}
-            nginxinc/nginx-s3-gateway:latest
+            nginx/nginx-s3-gateway:latest-${{ steps.date.outputs.date }}
+            nginx/nginx-s3-gateway:latest
+
+      # Verify the pushed image, per architecture, by the digest just emitted
+      # - the same digest the variant jobs build on. The check reads the nginx
+      # release from the binary and the package database inside the image,
+      # not from the Dockerfile: the scheduled weekly run republishes :latest
+      # without a commit, so a build-time drift (an apt resolution moving the
+      # binary off the pinned release) would otherwise ship unnoticed. A
+      # failure here also stops the dependent variant jobs.
+      - name: Verify the published image [oss]
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway@${{ steps.build.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            docker pull --quiet --platform "${platform}" "${IMAGE}"
+            make verify-image NGINX_TYPE=oss VERIFY_IMAGE="${IMAGE}" VERIFY_PLATFORM="${platform}"
+            docker image rm --force "${IMAGE}"
+          done
 
   publish-unprivileged:
     name: Publish NGINX OSS unprivileged image
@@ -250,35 +259,28 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Get secrets from Azure
-        uses: nginx/ci-self-hosted/.github/actions/get-from-vault@5c3e1f8b51f66a851fdba80f70e19cf966199730
-        with:
-          client-id: ${{ secrets.SYSENG_CLIENT_ID }}
-          tenant-id: ${{ secrets.SYSENG_TENANT_ID }}
-          vault-name: ${{ secrets.SYSENG_VAULT_NAME }}
-          secret-names: "docker-username, docker-github-syseng-rw-token"
-          env-names: "DOCKER_HUB_USERNAME, DOCKER_HUB_RW_TOKEN"
-
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: 9830d11e-91eb-4ddb-babb-9badee0db80b
         with:
-          username: ${{ env.DOCKER_HUB_USERNAME }}
-          password: ${{ env.DOCKER_HUB_RW_TOKEN }}
+          username: nginx
 
       - name: Build and push image [unprivileged]
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           file: Dockerfile.unprivileged
           context: .
@@ -290,8 +292,21 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway:unprivileged-oss-${{ needs.publish-base.outputs.date }}
             ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway:unprivileged-oss
-            nginxinc/nginx-s3-gateway:unprivileged-oss-${{ needs.publish-base.outputs.date }}
-            nginxinc/nginx-s3-gateway:unprivileged-oss
+            nginx/nginx-s3-gateway:unprivileged-oss-${{ needs.publish-base.outputs.date }}
+            nginx/nginx-s3-gateway:unprivileged-oss
+
+      # Same check as the base image's, on the variant's own digest: the
+      # unprivileged build runs as the nginx user, and the verifier renders the
+      # templates and runs nginx -t under that user too.
+      - name: Verify the published image [unprivileged]
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway@${{ steps.build.outputs.digest }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            docker pull --quiet --platform "${platform}" "${IMAGE}"
+            make verify-image NGINX_TYPE=oss VERIFY_IMAGE="${IMAGE}" VERIFY_PLATFORM="${platform}"
+            docker image rm --force "${IMAGE}"
+          done
 
   # One job per architecture, each on a native runner. Pushed by digest so no
   # per-architecture tag is published: the digests are collected by the
@@ -322,10 +337,10 @@ jobs:
       # No setup-qemu-action: each leg builds only its own architecture, which
       # is the entire point of splitting this job.
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -333,7 +348,7 @@ jobs:
 
       - name: Build and push image by digest [latest-njs]
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           file: Dockerfile.latest-njs
           context: .
@@ -342,6 +357,17 @@ jobs:
           platforms: ${{ matrix.platform }}
           provenance: false
           outputs: type=image,name=ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway,push-by-digest=true,name-canonical=true,push=true
+
+      # Verified here, on the native runner, before the manifest job turns the
+      # digest into user-visible tags. This variant overwrites the njs module
+      # and CLI with files built from source, so the check that nginx -t loads
+      # the module into the base's binary is the one that matters most for it.
+      - name: Verify the published image [latest-njs]
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway@${{ steps.build.outputs.digest }}
+        run: |
+          docker pull --quiet "${IMAGE}"
+          make verify-image NGINX_TYPE=oss VERIFY_IMAGE="${IMAGE}" VERIFY_PLATFORM="${{ matrix.platform }}"
 
       # The digest is the filename; the file itself is empty. The manifest job
       # globs the directory, so it needs no knowledge of how many
@@ -353,7 +379,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload the digest
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-latest-njs-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -374,36 +400,28 @@ jobs:
       STAGING_IMAGE: ghcr.io/${{ github.repository }}/nginx-oss-s3-gateway
     steps:
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Download the per-architecture digests
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: digest-latest-njs-*
           merge-multiple: true
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Get secrets from Azure
-        uses: nginx/ci-self-hosted/.github/actions/get-from-vault@5c3e1f8b51f66a851fdba80f70e19cf966199730
-        with:
-          client-id: ${{ secrets.SYSENG_CLIENT_ID }}
-          tenant-id: ${{ secrets.SYSENG_TENANT_ID }}
-          vault-name: ${{ secrets.SYSENG_VAULT_NAME }}
-          secret-names: "docker-username, docker-github-syseng-rw-token"
-          env-names: "DOCKER_HUB_USERNAME, DOCKER_HUB_RW_TOKEN"
-
       - name: Login to Docker Hub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: 9830d11e-91eb-4ddb-babb-9badee0db80b
         with:
-          username: ${{ env.DOCKER_HUB_USERNAME }}
-          password: ${{ env.DOCKER_HUB_RW_TOKEN }}
+          username: nginx
 
       # imagetools assembles the manifest list from the staged per-architecture
       # digests and pushes it to every tag. The ghcr tags resolve within the
@@ -428,8 +446,8 @@ jobs:
           docker buildx imagetools create \
             --tag "${STAGING_IMAGE}:latest-njs-oss-${DATE}" \
             --tag "${STAGING_IMAGE}:latest-njs-oss" \
-            --tag "nginxinc/nginx-s3-gateway:latest-njs-oss-${DATE}" \
-            --tag "nginxinc/nginx-s3-gateway:latest-njs-oss" \
+            --tag "nginx/nginx-s3-gateway:latest-njs-oss-${DATE}" \
+            --tag "nginx/nginx-s3-gateway:latest-njs-oss" \
             "${sources[@]}"
 
       - name: Show the published manifest

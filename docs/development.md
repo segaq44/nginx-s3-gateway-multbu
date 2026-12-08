@@ -63,6 +63,42 @@ Two similarly located files in the same directory are *not* extension points
   `PROXY_CACHE_IGNORE_HEADERS` is set, and stays empty otherwise. Set that
   variable instead of editing this file.
 
+#### Predicate routing and custom locations
+
+The gateway uses predicate locations (GH-609) nested inside `location /` to
+reject unsupported methods and answer CORS preflights. A matching nested
+predicate finishes lookup **before server-level regex locations are checked**.
+The shipped `*/index.html` regex is explicitly excluded from these predicates
+to preserve its sanitized method-rejection responses.
+
+When upgrading a deployment with custom regex locations in `s3_server.conf`,
+check whether those handlers must still receive non-read requests. Such a
+handler can now be preempted by the gateway's 405 or preflight 204 response.
+To preserve its precedence, override `default.conf.template` and place the
+applicable regex alongside the predicate locations inside `location /`, for
+example:
+
+```nginx
+location / {
+    location ~ ^/custom-health$ {
+        auth_request off;
+        return 200;
+    }
+
+    # Keep the gateway's predicate locations and remaining directives here.
+}
+```
+
+Regex locations at that nesting level are checked before its predicates.
+Review inherited directives when moving a handler: the example explicitly
+disables the parent's credential `auth_request`. Custom handlers that must
+apply beneath other, longer prefix locations need placement appropriate to
+those prefixes as well. Exact matches and longer custom prefix locations
+also bypass the predicates under `/`, just like the shipped health/SOAP
+prefixes. See the [location lookup documentation][location-lookup].
+
+[location-lookup]: https://nginx.org/en/docs/http/ngx_http_core_module.html#location
+
 ### Examples
 
 In the [examples/ directory](/examples), there are `Dockerfile` examples that
@@ -106,6 +142,17 @@ Other useful targets:
   `common/etc/nginx/include/*.js` use `make test` to rebuild first.
 - `make test-unit` / `make test-integration` — run just the unit or just the
   integration half of the suite against the already-built image.
+- `make test-run` — bring up the integration stack (gateway on
+  `http://localhost:8989`, seeded S3 origin on `http://localhost:9090`,
+  credentials in `test/docker-compose.yaml`) and stream the gateway logs; a
+  single Ctrl-C tears it down (`make clean` if a run is ever left behind, for
+  example after repeated Ctrl-Cs interrupted the teardown). Directory
+  listing and append-slash are on and index pages are off with SigV4 by
+  default, so the root URL shows the object listing; override
+  any gateway setting the compose file passes through per run, e.g.
+  `make test-run ALLOW_DIRECTORY_LIST=false AWS_SIGS_VERSION=2`. It shares
+  the compose project and host ports with `make test-integration`, so run
+  one at a time.
 - `make test-latest-njs` / `make test-unprivileged` — build and test the
   image variants.
 - `make test-matrix` — reproduce the CI matrix locally.
@@ -137,7 +184,9 @@ credential-endpoint mock for the dynamic-credentials phase, the
 static credentials as mounted secret files, and the
 `test/docker-compose.assume-role.yaml` override switching the gateway to STS
 AssumeRole credentials for the assume-role phase), seeds the RustFS S3 origin with
-the fixtures in `test/data/`, and invokes the test scripts across a matrix of
+the fixtures in `test/data/` (the compose wrapper, readiness poll and seeding recipe
+live in `test/integration/compose_stack_lib.sh`, shared with `make test-run`), and
+invokes the test scripts across a matrix of
 gateway configurations, including HTTPS origins with TLS verification and a
 CORS-enabled phase. New
 shell scripts under `test/` and `test/integration/` are picked up by

@@ -60,7 +60,7 @@ the documented `true`/`false` forms.
 | `JS_TRUSTED_CERT_PATH`                | No        |                                                                                                                                                       |                                                     | Enables the `js_fetch_trusted_certificate` directive when retrieving AWS credentials and sets the path (on the container) to the specified path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `HEADER_PREFIXES_TO_STRIP`            | No        |                                                                                                                                                       |                                                     | A list of HTTP header prefixes that exclude headers from client responses. List should be specified in lower-case and a semicolon (;) should be used to as a delimiter between values. For example: x-goog-;x-something-. Headers starting with x-amz- will be stripped by default for security reasons unless explicitly added in HEADER_PREFIXES_ALLOWED.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `HEADER_PREFIXES_ALLOWED`             | No        |                                                                                                                                                       |                                                     | A list of allowed prefixes for HTTP headers that are returned to the client in responses. List should be specified in lower-case and a semicolon (;) should be used to as a delimiter between values. For example: x-amz-;x-something-. It is NOT recommended to return x-amz- headers for security reasons. Think carefully about what is allowed here.                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `CORS_ENABLED`                        | No        | `true`, `false`                                                                                                                                       | `false`                                             | Flag that enables CORS headers on GET and HEAD requests and enables pre-flight OPTIONS requests. If enabled, this will add CORS headers for "fully open" cross domain requests by default, meaning all domains are allowed, similar to the settings show in [this example](https://enable-cors.org/server_nginx.html). The advertised `Access-Control-Allow-Methods` mirrors the read-only method policy the gateway enforces (`GET, HEAD, OPTIONS`), and the method-rejection (`405`) and sanitized-`404` responses carry `Access-Control-Allow-Origin` so cross-origin scripts observe the real status. CORS settings can be fine-tuned by overwriting the [`cors.conf.template`](/common/etc/nginx/templates/gateway/cors.conf.template) file.                    |
+| `CORS_ENABLED`                        | No        | `true`, `false`                                                                                                                                       | `false`                                             | Flag that enables CORS headers on GET and HEAD requests and enables pre-flight OPTIONS requests. If enabled, this will add CORS headers for "fully open" cross domain requests by default, meaning all domains are allowed, similar to the settings show in [this example](https://enable-cors.org/server_nginx.html). The advertised `Access-Control-Allow-Methods` mirrors the read-only method policy the gateway enforces (`GET, HEAD, OPTIONS`), and the method-rejection (`405`) and sanitized-`404` responses carry `Access-Control-Allow-Origin` so cross-origin scripts observe the real status. See [Customizing CORS Responses](#customizing-cors-responses) for the separate preflight and GET/HEAD templates.                                           |
 | `CORS_ALLOWED_ORIGIN`                 | No        |                                                                                                                                                       |                                                     | Value to set to be returned from the CORS `Access-Control-Allow-Origin` header, including on the method-rejection (`405`) and sanitized-`404` responses. This value is only used if CORS is enabled. (default: \*)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `STRIP_LEADING_DIRECTORY_PATH`        | No        |                                                                                                                                                       |                                                     | Removes a portion of the path in the requested URL (if configured). Useful when deploying to an ALB under a folder (eg. `www.mysite.com/somepath`). Trailing slashes are trimmed from the value (`/somepath` and `/somepath/` are equivalent), so a trailing slash does not anchor the match to a path-segment boundary: `/somepath` also matches `/somepathextra`. The value is a regex fragment, so a boundary can be required explicitly, e.g. `/somepath(?=/\|$)`.                                                                                                                                                                                                                                                                                               |
 | `PREFIX_LEADING_DIRECTORY_PATH`       | No        |                                                                                                                                                       |                                                     | Prefix to prepend to all S3 object paths. Useful to serve only a subset of an S3 bucket. When used in combination with `STRIP_LEADING_DIRECTORY_PATH`, this allows the leading path to be replaced, rather than just removed. When directory listing is enabled, this prefix is stripped from generated links and the "Index of" heading so that listings reflect the client-facing path (see [Configuring Directory Listing](#configuring-directory-listing)). The value is normalized to a leading slash with all trailing slashes removed (`/b`, `/b/`, and `b` are equivalent); `/` or an empty value disables the prefix. Values containing a single quote or a literal `$` are rejected at startup because the value is rendered into the NGINX configuration. |
@@ -102,6 +102,29 @@ There are few optional environment variables that can be used.
   then the STS endpoint generated will be coded to the current AWS region. This
   environment variable will be ignored if `STS_ENDPOINT` is set. Valid options are:
   `global` (default) or `regional`.
+
+### Customizing CORS Responses
+
+With `CORS_ENABLED=true`, OPTIONS is answered by terminal predicate locations
+with a 204 response; GET and HEAD responses are decorated separately.
+Override these templates to customize the headers:
+
+- [`cors_preflight.conf.template`](/common/etc/nginx/templates/gateway/cors_preflight.conf.template)
+  controls OPTIONS responses. Keep its `return 204;` directive so preflight
+  requests cannot fall through to an S3 proxy.
+- [`cors.conf.template`](/common/etc/nginx/templates/gateway/cors.conf.template)
+  controls GET/HEAD response headers across the proxy and error locations.
+
+When upgrading an existing `cors.conf.template` override, move its OPTIONS
+header customizations into `cors_preflight.conf.template` and remove the old
+OPTIONS branch. Keep advertised methods and allowed headers consistent across
+both files. If you override `default.conf.template`, rebase that override on
+the new template too: OPTIONS handling now lives in its predicate locations,
+and retaining the old routing with the new `cors.conf` makes preflights fail.
+Method rejection and preflight selection use the normalized
+`CORS_ENABLED` setting; no Origin request header is required for selection.
+For custom location precedence, see
+[Predicate routing and custom locations](development.md#predicate-routing-and-custom-locations).
 
 ### Choosing a `S3_STYLE` Setting
 
@@ -227,6 +250,17 @@ The `STRIP_LEADING_DIRECTORY_PATH` environment variable allows one to host an
 S3 bucket in a subfolder on an ALB. For example, if you wanted to expose the
 root of a bucket under the path `www.mysite.com/somepath`, you would set this
 variable to `/somepath`.
+
+The value is a regular-expression fragment that the gateway anchors to the
+start of the request path; the remainder of the path is bound to a named
+capture (`$s3gw_path_after_strip`) that is used only inside the rewrite. That
+name is reserved — a fragment that declares the same capture name fails at
+startup with a duplicate-name regex error. Because the remainder is named, a
+fragment may contain groups of its own without affecting the rewrite:
+`/v(1|2)` strips `/v1` and `/v2` alike. Prefer non-capturing groups,
+`(?:...)`, when a group only exists to bound an alternation. Alternatives
+must be grouped: `^/foo|/bar` means "`/foo` at the start, or `/bar`
+anywhere", not "`/foo` or `/bar` at the start".
 
 ### Path Normalization
 
@@ -378,7 +412,7 @@ docker run --env-file ./settings --publish 80:80 --name nginx-s3-gateway \
     --env S3_SERVER=storage.googleapis.com \
     --env PROXY_CACHE_IGNORE_HEADERS="Cache-Control Expires" \
     --env HEADER_PREFIXES_TO_STRIP="x-goog-;x-guploader-uploadid;cache-control" \
-    ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:latest
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest
 ```
 
 `PROXY_CACHE_IGNORE_HEADERS` changes only what the *gateway* caches. The origin's `Cache-Control` header is still
@@ -496,10 +530,26 @@ sudo env $(cat settings.example) ./standalone_ubuntu_oss_install.sh
 NGINX is installed from the
 [mainline package repository](https://nginx.org/en/linux_packages.html#Ubuntu)
 (`https://nginx.org/packages/mainline/ubuntu`), which is the same branch the
-container images track, so a systemd install runs the same NGINX version as a
-container deployment. Note that nginx.org labels the suite `stable` in both
+OSS container images track. The installed version may be newer than the
+container's pinned release. Note that nginx.org labels the suite `stable` in both
 branches, so `apt-cache policy nginx` reports `nginx:stable` either way — the
 branch is selected by the repository URL, not by the suite name.
+
+The shared gateway templates require **NGINX 1.31.6 or newer** for predicate
+routing and its nested-location lookup fixes. Container OSS builds pin a newer
+release; Plus builds use **PLS.37.2.0.1 CR** (NGINX 1.31.6), with matching
+dynamic modules. This moves Plus from the 37.0 LTS track to the CR track;
+37.0 LTS cannot load these templates. See the [Plus release notes][plus-releases].
+Plan to update the Plus pin as new CRs ship: the preceding CR reaches end of
+support when its successor is released, unlike the extended LTS lifecycle.
+
+The standalone installer checks the installed binary before replacing gateway
+configuration. It does not automatically upgrade already-installed packages:
+upgrade NGINX together with its njs and XSLT modules before re-running an older
+installation. Upgrading only the gateway templates on an older NGINX binary
+is insufficient.
+
+[plus-releases]: https://docs.nginx.com/nginx/releases/
 
 Hosts installed before the gateway switched to mainline are still configured for
 the stable branch. The script never rewrites an existing
@@ -519,26 +569,60 @@ which no longer signs any `Release` file — `apt-get update` fails there with
 keyring from the current key bundle, so run it before the commands above if
 `apt-get update` reports a missing key.
 
+### Upgrading NGINX on an Existing Install
+
+The install script only installs packages that are absent, so re-running it
+does **not** upgrade an NGINX that is already installed. To move a host to a
+newer NGINX release — for example, to pick up a security release — first
+confirm that `/etc/apt/sources.list.d/nginx.list` points at the branch that
+carries the release you need (see the mainline migration note above; a
+security fix is published to both branches, under different version numbers),
+then upgrade the server and its modules together (the njs module package
+depends on an exact NGINX version, so naming all three keeps apt from holding
+one of them back):
+
+```shell-session
+sudo apt-get update
+sudo apt-get install nginx nginx-module-njs nginx-module-xslt
+```
+
+Then re-run the install script to refresh the gateway's configuration templates
+(it downloads them from the branch it is given, `main` by default), and restart
+the service:
+
+```shell-session
+sudo systemctl restart nginx
+```
+
+A restart is required rather than `nginx -s reload`: the templates are
+re-rendered by the service's `ExecStartPre` step, and a reload keeps the master
+process — and so the old binary — running. Confirm the running version with
+`nginx -v` and check that the master process in `ps` was started after the
+upgrade. The fixed version for a given advisory is listed on the
+[nginx security advisories](https://nginx.org/en/security_advisories.html) page
+for both branches; a host still on the stable branch needs that branch's fixed
+version, not mainline's.
+
 ## Running in Containers
 
 ### Running the Public Open Source NGINX Container Image
 
 The latest builds of the gateway (that use open source NGINX) are available on
-the project's Github [package repository](https://github.com/nginxinc/nginx-s3-gateway/pkgs/container/nginx-s3-gateway%2Fnginx-oss-s3-gateway).
+the project's Github [package repository](https://github.com/nginx/nginx-s3-gateway/pkgs/container/nginx-s3-gateway%2Fnginx-oss-s3-gateway).
 
 To run with the public open source image, replace the `settings` file specified
 below with a file containing your settings, and run the following command:
 
 ```text
 docker run --env-file ./settings --publish 80:80 --name nginx-s3-gateway \
-    ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:latest
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest
 ```
 
 If you would like to run with the latest njs version, run:
 
 ```text
 docker run --env-file ./settings --publish 80:80 --name nginx-s3-gateway \
-    ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:latest-njs-oss
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest-njs-oss
 ```
 
 Alternatively, if you would like to pin your version to a specific point in
@@ -546,8 +630,37 @@ time release, find the version with an embedded date and run:
 
 ```text
 docker run --env-file ./settings --publish 80:80 --name nginx-s3-gateway \
-    ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:latest-njs-oss-20220310
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest-njs-oss-20220310
 ```
+
+#### Upgrading a Running Container
+
+The gateway's configuration is rendered from templates at container start, and
+the NGINX binary lives in the image, so neither is changed by anything short of
+replacing the container. To pick up a new image — for example, one built on an
+NGINX security release — pull it and recreate the container:
+
+```text
+docker pull ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest
+docker rm -f nginx-s3-gateway
+docker run --env-file ./settings --publish 80:80 --name nginx-s3-gateway \
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest
+```
+
+The NGINX release an image ships is reported by the binary inside it, not by
+the image's `NGINX_VERSION` environment variable, which is inherited from the
+base image and is not updated when a build moves the binary:
+
+```text
+docker run --rm --entrypoint nginx \
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest -v
+```
+
+If you maintain a copy of `default.conf.template` (or another template) outside
+the image — mounted over `/etc/nginx/templates/` or baked into a derived image —
+it is not updated by pulling a new image. Compare it against the version in the
+release you are upgrading to and carry across any changes, so that fixes made in
+the shipped templates reach your deployment.
 
 #### Running Unprivileged Container Images
 
@@ -558,14 +671,14 @@ To run an unprivileged image, use the `unprivileged-oss` tag and map to port **8
 
 ```text
 docker run --env-file ./settings --publish 80:8080 --name nginx-s3-gateway \
-    ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:unprivileged-oss-20250718
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:unprivileged-oss-20250718
 ```
 
 Alternatively, you can map host port 8080 to container port 8080 to avoid requiring elevated privileges on the host:
 
 ```text
 docker run --env-file ./settings --publish 8080:8080 --name nginx-s3-gateway \
-    ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:unprivileged-oss-20250718
+    ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:unprivileged-oss-20250718
 ```
 
 ### Building the Public Open Source NGINX Container Image
@@ -918,7 +1031,7 @@ spec:
       serviceAccountName: nginx-s3-gateway
       containers:
         - name: nginx-s3-gateway
-          image: "ghcr.io/nginxinc/nginx-s3-gateway/nginx-oss-s3-gateway:latest-20220916"
+          image: "ghcr.io/nginx/nginx-s3-gateway/nginx-oss-s3-gateway:latest-20220916"
           imagePullPolicy: IfNotPresent
           env:
             - name: S3_BUCKET_NAME
@@ -1000,8 +1113,8 @@ which is routed to trailing-slash handling instead) and all three equivalent `er
 The templates are re-rendered on every container start, so rather than rebuilding the image you can bind-mount an
 edited copy of a template over its path under `/etc/nginx/templates/`.
 
-[default-conf-template]: https://github.com/nginxinc/nginx-s3-gateway/blob/main/common/etc/nginx/templates/default.conf.template
-[s3-location-common-template]: https://github.com/nginxinc/nginx-s3-gateway/blob/main/common/etc/nginx/templates/gateway/s3_location_common.conf.template
+[default-conf-template]: https://github.com/nginx/nginx-s3-gateway/blob/main/common/etc/nginx/templates/default.conf.template
+[s3-location-common-template]: https://github.com/nginx/nginx-s3-gateway/blob/main/common/etc/nginx/templates/gateway/s3_location_common.conf.template
 
 ```bash
 error_page 400 401 402 403 405 406 407 408 409 410 411 412 413 414 415 416 417 418 420 422 423 424 426 428 429 431 444 449 450 451 500 501 502 503 504 505 506 507 508 509 510 511 =404 @error404;

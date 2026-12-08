@@ -24,7 +24,9 @@
 # The suite starts RustFS plus the gateway, seeds test data, then drives
 # test/integration/test_api.sh and test_cache_bypass.sh through a matrix of
 # gateway configurations. The entrypoint-script tests run first since they
-# only need the image, not the compose environment.
+# only need the image, not the compose environment. The compose wrapper, the
+# readiness polls and the seeding recipe are shared with make test-run
+# through test/integration/compose_stack_lib.sh.
 #
 # Environment:
 #   DOCKER           docker CLI to use (default: docker)
@@ -50,10 +52,8 @@ nginx_server_port="8989"
 test_server="${nginx_server_proto}://${nginx_server_host}:${nginx_server_port}"
 test_fail_exit_code=2
 no_dep_exit_code=3
-build_dep_exit_code=4
 
 test_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
-repo_dir="$( dirname "${test_dir}" )"
 test_compose_config="${test_dir}/docker-compose.yaml"
 dynamic_credentials_compose_config="${test_dir}/docker-compose.dynamic-credentials.yaml"
 secret_file_credentials_compose_config="${test_dir}/docker-compose.secret-file-credentials.yaml"
@@ -121,42 +121,29 @@ else
   gateway_listen_port=80
 fi
 
-is_windows="0"
-if [ "${OS:-}" == "Windows_NT" ]; then
-  is_windows="1"
-elif command -v uname > /dev/null; then
-  uname_output="$(uname -s)"
-  if [[ "${uname_output}" == *"_NT-"* ]]; then
-    is_windows="1"
-  fi
-fi
-
 docker_cmd="$(command -v "${DOCKER}" || true)"
 if ! [ -x "${docker_cmd}" ]; then
   e "required dependency not found: ${DOCKER} not found in the path or not executable"
   exit ${no_dep_exit_code}
 fi
 
-# An array so that a docker path containing spaces (e.g. Git Bash resolving
-# to '/c/Program Files/Docker/.../docker') survives expansion intact. The
-# legacy docker-compose fallback only applies to the stock docker CLI: with a
-# DOCKER override (e.g. podman) it would silently drive the compose stack
-# with a different engine than the rest of the suite.
-if "${docker_cmd}" compose version > /dev/null 2>&1; then
-  docker_compose_cmd=("${docker_cmd}" compose)
-elif [ "${DOCKER}" == "docker" ] && command -v docker-compose > /dev/null; then
-  docker_compose_cmd=(docker-compose)
-else
-  e "required dependency not found: ${DOCKER} compose (or docker-compose) not found in the path or not executable"
-  exit ${no_dep_exit_code}
-fi
-e "Using Docker Compose command: ${docker_compose_cmd[*]}"
-
 curl_cmd="$(command -v curl || true)"
 if ! [ -x "${curl_cmd}" ]; then
   e "required dependency not found: curl not found in the path or not executable"
   exit ${no_dep_exit_code}
 fi
+
+# The compose command detection, compose wrapper, gateway readiness poll and
+# origin seeding recipe come from the shared stack lib so that make test-run
+# stands up exactly the stack this suite tests against. The directive lets
+# the linter follow the lib, whose docker_compose_cmd the overlay wrappers
+# below read back (their env -u scrub cannot invoke a shell function).
+# shellcheck source=test/integration/compose_stack_lib.sh
+. "${test_dir}/integration/compose_stack_lib.sh" \
+  "${docker_cmd}" "${DOCKER}" "${curl_cmd}" \
+  "${test_compose_config}" "${test_compose_project}" \
+  "${NGINX_TYPE}" "${gateway_listen_port}" \
+  "${test_server}" "${s3_origin_bucket}"
 
 # origin_client (and the aws_cmd lookup, which aborts with the no-dependency
 # exit code when the AWS CLI is missing) comes from the shared client lib:
@@ -165,71 +152,6 @@ fi
 . "${test_dir}/integration/s3_client_lib.sh" \
   "${s3_origin_server}" "${s3_origin_user}" "${s3_origin_passwd}"
 s3_client_announce
-
-# Blocks until the gateway answers an HTTP request, replacing the external
-# wait-for-it dependency.
-#
-# Two problems with the previous arrangement. wait-for-it was an optional
-# tool, so on a host that lacked it these waits silently became no-ops. And
-# even where it was installed it only proved the *published* port was open:
-# docker binds the host side of a port mapping as soon as the container
-# starts, so a TCP connect succeeds while nginx inside is still booting. The
-# downstream suites each carry their own 2s/4s/6s backoff loop to absorb that
-# gap, and it fired on nearly every configuration change - 13 times in a
-# representative CI run, all of it pure sleep.
-#
-# Polling the same HEAD request those suites use closes the gap for real:
-# curl reports 000 until nginx accepts and answers, so this returns only once
-# a request would actually succeed, and the downstream backoffs stop firing.
-#
-# Exits non-zero on timeout so callers abort under errexit rather than
-# proceeding against a gateway that never came up.
-gateway_wait_timeout=15
-wait_for_gateway() {
-  poll_limit=$((gateway_wait_timeout * 5))
-  for (( poll=0; poll<poll_limit; poll++ )); do
-    # `|| true` because curl exits non-zero (while still printing 000) until
-    # the gateway answers, which errexit would otherwise treat as fatal.
-    gateway_status="$("${curl_cmd}" -s -o /dev/null -w '%{http_code}' \
-      --head --max-time 2 "${test_server}" || true)"
-    if [ "${gateway_status}" != "000" ]; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  e "timed out after ${gateway_wait_timeout}s waiting for the gateway at ${test_server}"
-  return 1
-}
-
-prepare_compose_env() {
-  # Hint to docker-compose the internal port to map for the container
-  if [ "${UNPRIVILEGED}" -eq 1 ]; then
-    export NGINX_INTERNAL_PORT=8080
-  else
-    export NGINX_INTERNAL_PORT=80
-  fi
-
-  if [ "${NGINX_TYPE}" == "plus" ]; then
-    if [ -f /etc/nginx/license.jwt ]; then
-      NGINX_LICENSE_JWT="$(cat /etc/nginx/license.jwt)"
-    elif [ -f "${repo_dir}/license.jwt" ]; then
-      NGINX_LICENSE_JWT="$(cat "${repo_dir}/license.jwt")"
-    else
-      e "NGINX Plus license file not found: /etc/nginx/license.jwt or ${repo_dir}/license.jwt"
-      exit ${build_dep_exit_code}
-    fi
-  else
-    NGINX_LICENSE_JWT=""
-  fi
-
-  export NGINX_LICENSE_JWT
-}
-
-compose() {
-  prepare_compose_env
-
-  "${docker_compose_cmd[@]}" -f "${test_compose_config}" -p "${test_compose_project}" "$@"
-}
 
 compose_dynamic_credentials() {
   prepare_compose_env
@@ -340,100 +262,13 @@ generate_tls_test_certs() {
 }
 
 integration_test_data() {
-  # Write problematic files to disk if we are not on Windows. Originally,
-  # these files were checked in, but that prevented the git repository from
-  # being cloned on Windows machines.
-  if [ "$is_windows" == "0" ]; then
-    echo "Writing weird filename: ${test_dir}/data/bucket-1/a/%@!*()=\$#^&|.txt"
-    echo 'We are but selling water next to a river.' > "${test_dir}"'/data/bucket-1/a/%@!*()=$#^&|.txt'
-  fi
+  write_special_character_fixture
 
   p "Starting Docker Compose Environment"
   # COMPOSE_COMPATIBILITY=true Supports older style compose filenames with _ vs -
   COMPOSE_COMPATIBILITY=true compose up -d
 
-  seed_origin_data
-}
-
-seed_origin_data() {
-
-  # Hit the origin's health check end point to see if it has started up.
-  # This is the only readiness gate for phases that start the origin alone
-  # (integration_test_assume_role's `up -d rustfs` returns before the
-  # healthcheck passes, unlike the full `up -d`, where the gateway's
-  # depends_on blocks on it), so fail with a clear message rather than
-  # falling through to client commands that would abort the suite with an
-  # opaque connectivity error.
-  origin_is_up=""
-  for (( i=1; i<=15; i++ ))
-  do
-    echo "Querying the S3 origin to see if it is ready"
-    # `|| true` keeps errexit from aborting the retry loop when the origin is
-    # not listening yet (curl exits 7 on connection refused but still prints
-    # 000).
-    origin_is_up="$(${curl_cmd} --insecure -s -o /dev/null -w '%{http_code}' "${s3_origin_server}"/health || true)"
-    if [ "${origin_is_up}" = "200" ]; then
-      break
-    else
-      sleep 2
-    fi
-  done
-  if [ "${origin_is_up}" != "200" ]; then
-    e "the S3 origin at ${s3_origin_server} did not become ready (last health status: ${origin_is_up})"
-    exit "$test_fail_exit_code"
-  fi
-
-  # RustFS's IAM subsystem can lag /health right after a stack recreation
-  # (authenticated calls are rejected with "waiting for iam"), so also gate
-  # on an authenticated API call. list-buckets is used because it succeeds
-  # for the root user whether or not the bucket exists yet. The probe's
-  # stderr is kept (2>&1 before the stdout redirect captures only stderr) and
-  # printed on exhaustion: an InvalidAccessKeyId from drifted credentials
-  # would otherwise be indistinguishable from the IAM lag this loop absorbs.
-  iam_is_up=""
-  iam_probe_error=""
-  for (( i=1; i<=15; i++ ))
-  do
-    echo "Querying the S3 origin API to see if it accepts authenticated requests"
-    if iam_probe_error="$(origin_client s3api list-buckets 2>&1 > /dev/null)"; then
-      iam_is_up="1"
-      break
-    else
-      sleep 2
-    fi
-  done
-  if [ "${iam_is_up}" != "1" ]; then
-    e "the S3 origin at ${s3_origin_server} did not accept an authenticated request"
-    e "last error from the S3 client: ${iam_probe_error}"
-    exit "$test_fail_exit_code"
-  fi
-
-  p "Adding test data to container"
-  # A bucket left behind by an aborted previous run (compose containers
-  # survive a failed teardown) must not fail the seeding step under errexit
-  # (the equivalent of the previous S3 client's ignore-existing bucket
-  # creation), so a create-bucket failure falls back to a head-bucket probe:
-  # it succeeds when the failure was BucketAlreadyOwnedByYou and keeps a
-  # genuine failure loud - head-bucket's stderr is not discarded and errexit
-  # aborts on it. Probe-then-create would instead abort the suite when a
-  # transient probe failure sent an existing bucket into create-bucket.
-  if ! origin_client s3api create-bucket --bucket "${s3_origin_bucket}" > /dev/null 2>&1; then
-    origin_client s3api head-bucket --bucket "${s3_origin_bucket}" > /dev/null
-  fi
-  echo "Copying contents of ${test_dir}/data/${s3_origin_bucket} to the S3 origin"
-  # --no-progress keeps the transfer meter out of CI logs but still prints
-  # one upload line per object. The --exclude patterns keep hidden files
-  # (.DS_Store, editor swap files - invisible to git because test/data is
-  # blanket-gitignored) out of the bucket the way the dotfile-skipping glob
-  # this replaced did: the directory-listing legs assert an exact object
-  # population, and a stray dotfile would shift every pagination page.
-  origin_client s3 cp --recursive --no-progress \
-    --exclude ".*" --exclude "*/.*" \
-    "${test_dir}/data/${s3_origin_bucket}" "s3://${s3_origin_bucket}"
-  # RustFS declares VOLUME /data, so `docker diff` (which the seeding step
-  # once printed here) would show nothing; list the seeded objects instead.
-  echo "Seeded bucket contents:"
-  origin_client s3 ls --recursive "s3://${s3_origin_bucket}"
+  seed_origin_data "${s3_origin_server}"
 }
 
 integration_test_listen_directives() {
@@ -496,6 +331,10 @@ integration_test() {
   COMPOSE_COMPATIBILITY=true AWS_SIGS_VERSION=$1 ALLOW_DIRECTORY_LIST=$2 PROVIDE_INDEX_PAGE=$3 APPEND_SLASH_FOR_POSSIBLE_DIRECTORY=$4 STRIP_LEADING_DIRECTORY_PATH=$5 PREFIX_LEADING_DIRECTORY_PATH=$6 DIRECTORY_LISTING_PAGE_SIZE="" compose up -d
 
   wait_for_gateway
+
+  # Run before test_api.sh's STRIP/PREFIX early exits so every rewrite leg
+  # checks the viewer-path method policy, not just unprefixed deployments.
+  bash "${test_dir}/integration/test_predicate_routing.sh" "${test_server}" false
 
   p "Starting HTTP API tests (v$1 signatures)"
   echo "  test/integration/test_api.sh \"$test_server\" \"$test_dir\" $1 $2 $3 $4 $5 $6"
@@ -644,6 +483,7 @@ integration_test_cors() {
   p "Starting CORS tests"
   echo "  test/integration/test_cors.sh \"$test_server\" \"$test_dir\" \"${cors_test_origin}\""
   bash "${test_dir}/integration/test_cors.sh" "${test_server}" "${test_dir}" "${cors_test_origin}"
+  bash "${test_dir}/integration/test_predicate_routing.sh" "${test_server}" true "${cors_test_origin}"
 }
 
 request_status() {
@@ -742,6 +582,97 @@ integration_test_proxy_ssl() {
   assert_gateway_logs_contain "upstream SSL certificate does not match" "mismatched origin hostname verification"
 }
 
+integration_test_predicate_credentials() {
+  local cors credential_logs routing_logs
+  p "Testing terminal predicates with cold, unavailable credentials"
+  set_http_test_origin
+  for cors in false true; do
+    compose_dynamic_credentials down --volumes --remove-orphans || true
+    # Both caches start empty. The mock answers failures rather than going
+    # offline so its log proves whether credentials were requested at all.
+    COMPOSE_COMPATIBILITY=true TEST_CREDENTIALS_PATH=/unavailable CORS_ENABLED="${cors}" CORS_ALLOWED_ORIGIN="*" AWS_SIGS_VERSION=4 ALLOW_DIRECTORY_LIST=0 PROVIDE_INDEX_PAGE=0 APPEND_SLASH_FOR_POSSIBLE_DIRECTORY=0 STRIP_LEADING_DIRECTORY_PATH=/route PREFIX_LEADING_DIRECTORY_PATH=/b DIRECTORY_LISTING_PAGE_SIZE="" compose_dynamic_credentials up -d
+    wait_for_gateway
+
+    # Observe upstream transport independently of response status. Add a
+    # dedicated log without changing the response-header inheritance under
+    # test. Also exercise the documented nested custom-regex migration.
+    compose_dynamic_credentials exec -T nginx-s3-gateway sh -c '
+      set -eu
+      printf '\''log_format routing_probe "ROUTING_PROBE|$request_method|$uri|$status|$upstream_addr";\n'\'' > /etc/nginx/conf.d/00-routing-probe.conf
+      printf '\''access_log /dev/stdout routing_probe;\n'\'' >> /etc/nginx/conf.d/gateway/s3_server.conf
+      printf '\''location ~ ^/legacy-regex$ { return 203; }\n'\'' >> /etc/nginx/conf.d/gateway/s3_server.conf
+      sed -i '\''/    location \/ {/a\        location ~ ^/custom-health$ { auth_request off; return 202; }'\'' /etc/nginx/conf.d/default.conf
+      pid_file=$(sed -n '\''s/^[[:space:]]*pid[[:space:]]*\([^;]*\);/\1/p'\'' /etc/nginx/nginx.conf)
+      master_pid=$(cat "$pid_file")
+      old_children=$(cat "/proc/$master_pid/task/$master_pid/children")
+      if [ -z "$old_children" ]; then
+        echo "Cannot enumerate nginx workers for reload barrier" >&2
+        exit 1
+      fi
+      nginx -t && nginx -s reload || exit 1
+      for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        drained=1
+        for pid in $old_children; do
+          if [ -d "/proc/$pid" ]; then drained=0; fi
+        done
+        if [ "$drained" = 1 ]; then exit 0; fi
+        sleep 1
+      done
+      echo "Old nginx workers did not exit after reload" >&2
+      exit 1
+    '
+    # One response from a new worker is not a barrier: another request can
+    # still reach an old worker. Wait for all old master children above.
+    assert_request_status 202 "custom regex before rejection" -X POST "${test_server}/custom-health"
+    assert_request_status 202 "custom regex before preflight" -X OPTIONS "${test_server}/custom-health"
+    assert_request_status 203 "server regex still serves reads" "${test_server}/legacy-regex"
+    assert_request_status 405 "nested rejection before server regex" -X POST "${test_server}/legacy-regex"
+    if [ "${cors}" = true ]; then
+      assert_request_status 204 "nested preflight before server regex" -X OPTIONS "${test_server}/legacy-regex"
+    else
+      assert_request_status 405 "disabled preflight before server regex" -X OPTIONS "${test_server}/legacy-regex"
+    fi
+    bash "${test_dir}/integration/test_predicate_routing.sh" "${test_server}" "${cors}"
+
+    credential_logs="$(compose_dynamic_credentials logs ecs-credentials 2>&1)"
+    if grep -qF 'GET /unavailable' <<< "${credential_logs}"; then
+      e "FAIL: terminal routing fetched credentials"
+      exit "$test_fail_exit_code"
+    fi
+    routing_logs="$(compose_dynamic_credentials logs nginx-s3-gateway 2>&1)"
+    if ! grep -q 'ROUTING_PROBE|POST|/a.txt|405|-$' <<< "${routing_logs}" \
+      || grep -qE 'ROUTING_PROBE\|.*\|[^-][^|]*$' <<< "${routing_logs}"; then
+      e "FAIL: missing terminal transport observation or unexpected upstream request"
+      exit "$test_fail_exit_code"
+    fi
+
+    # Positive control runs last: prove the metadata log can observe a fetch,
+    # and unavailable credentials actually stop an ordinary read request.
+    assert_request_status 500 "cold read with unavailable credentials" "${test_server}/a.txt"
+    credential_logs="$(compose_dynamic_credentials logs ecs-credentials 2>&1)"
+    if ! grep -qF 'GET /unavailable' <<< "${credential_logs}"; then
+      e "FAIL: cold read did not query the metadata mock"
+      exit "$test_fail_exit_code"
+    fi
+
+    # A failed auth_request cannot validate the origin-transport observer.
+    # Enable real fixture credentials without restarting the gateway, then
+    # require a successful read and a logged upstream address for that read.
+    seed_origin_data "${s3_origin_server}"
+    compose_dynamic_credentials exec -T ecs-credentials sh -c '
+      curl --fail --silent http://127.0.0.1/credentials > /tmp/routing-credentials.tmp &&
+      chmod 644 /tmp/routing-credentials.tmp &&
+      mv /tmp/routing-credentials.tmp /tmp/routing-credentials.json
+    '
+    assert_request_status 200 "origin transport positive control" "${test_server}/route/e.txt"
+    routing_logs="$(compose_dynamic_credentials logs nginx-s3-gateway 2>&1)"
+    if ! grep -qE 'ROUTING_PROBE\|GET\|/route/e[.]txt\|200\|[^-][^|]*$' <<< "${routing_logs}"; then
+      e "FAIL: successful read did not produce an origin transport observation"
+      exit "$test_fail_exit_code"
+    fi
+  done
+}
+
 integration_test_dynamic_credentials() {
   p "Testing dynamic credential shared-memory caching"
   # Use the profile-aware config and remove its networks as well as its
@@ -750,11 +681,13 @@ integration_test_dynamic_credentials() {
   compose_dynamic_credentials down --volumes --remove-orphans || true
   set_http_test_origin
 
-  COMPOSE_COMPATIBILITY=true AWS_SIGS_VERSION=4 ALLOW_DIRECTORY_LIST=0 PROVIDE_INDEX_PAGE=0 APPEND_SLASH_FOR_POSSIBLE_DIRECTORY=0 STRIP_LEADING_DIRECTORY_PATH="" PREFIX_LEADING_DIRECTORY_PATH="" DIRECTORY_LISTING_PAGE_SIZE="" compose_dynamic_credentials up -d
+  COMPOSE_COMPATIBILITY=true TEST_CREDENTIALS_PATH=/credentials AWS_SIGS_VERSION=4 ALLOW_DIRECTORY_LIST=0 PROVIDE_INDEX_PAGE=0 APPEND_SLASH_FOR_POSSIBLE_DIRECTORY=0 STRIP_LEADING_DIRECTORY_PATH="" PREFIX_LEADING_DIRECTORY_PATH="" DIRECTORY_LISTING_PAGE_SIZE="" compose_dynamic_credentials up -d
   wait_for_gateway
-  seed_origin_data
+  seed_origin_data "${s3_origin_server}"
 
-  assert_request_status 200 "dynamic credentials first object request" "${test_server}/a.txt"
+  # Direct index requests bypass location / and need their own credential
+  # subrequest before signing (GH-518); keep this the first cache-warming read.
+  assert_request_status 200 "dynamic credentials first index request" "${test_server}/gh551-writeguard/index.html"
 
   # Captured rather than piped into grep -q for the same pipefail/SIGPIPE
   # reason as assert_gateway_logs_contain.
@@ -795,7 +728,7 @@ integration_test_secret_file_credentials() {
 
   COMPOSE_COMPATIBILITY=true AWS_SIGS_VERSION=4 ALLOW_DIRECTORY_LIST=0 PROVIDE_INDEX_PAGE=0 APPEND_SLASH_FOR_POSSIBLE_DIRECTORY=0 STRIP_LEADING_DIRECTORY_PATH="" PREFIX_LEADING_DIRECTORY_PATH="" DIRECTORY_LISTING_PAGE_SIZE="" compose_secret_file_credentials up -d
   wait_for_gateway
-  seed_origin_data
+  seed_origin_data "${s3_origin_server}"
 
   # A signed request only succeeds if the credentials made it out of the files
   # and through the nginx.conf env allowlist into the njs modules - a missing
@@ -820,14 +753,14 @@ integration_test_assume_role() {
   compose_assume_role down --volumes --remove-orphans || true
   set_http_test_origin
 
-  # The origin comes up alone and is seeded before the gateway starts: even
-  # wait_for_gateway's probe request triggers a credential fetch, and a
-  # failed STS call against a not-yet-ready origin would break the
-  # exactly-one-fetch cache assertion below. The AssumeRole caller is the
-  # origin's root user - RustFS permits that, where other S3 stores demand a
-  # dedicated IAM user - so no caller provisioning is needed.
+  # The origin comes up alone and is seeded before the gateway starts so
+  # that the first signed request below, which triggers the STS fetch,
+  # cannot race a not-yet-ready origin and break the exactly-one-fetch cache
+  # assertion. The AssumeRole caller is the origin's root user - RustFS
+  # permits that, where other S3 stores demand a dedicated IAM user - so no
+  # caller provisioning is needed.
   COMPOSE_COMPATIBILITY=true compose_assume_role up -d rustfs
-  seed_origin_data
+  seed_origin_data "${s3_origin_server}"
 
   COMPOSE_COMPATIBILITY=true AWS_SIGS_VERSION=4 ALLOW_DIRECTORY_LIST=0 PROVIDE_INDEX_PAGE=0 APPEND_SLASH_FOR_POSSIBLE_DIRECTORY=0 STRIP_LEADING_DIRECTORY_PATH="" PREFIX_LEADING_DIRECTORY_PATH="" DIRECTORY_LISTING_PAGE_SIZE="" compose_assume_role up -d
   wait_for_gateway
@@ -870,9 +803,8 @@ integration_test_assume_role() {
   fi
 
   # Cache reuse: a second object request must not add an STS call. Compared
-  # as a count delta rather than against an absolute 1 because the
-  # wait_for_gateway HEAD probe (2s cap) can legitimately abort its first
-  # credential fetch mid-flight on a slow runner and trigger one retry.
+  # as a count delta rather than against an absolute 1 so that the assertion
+  # does not depend on how many fetches the first request needed.
   assert_request_status 200 "assume role cached second object request" "${test_server}/b/e.txt"
   gateway_logs="$(compose_assume_role logs nginx-s3-gateway 2>&1)"
   sts_fetch_count_after="$(grep -cF 'Fetching credentials via STS AssumeRole' <<< "${gateway_logs}" || true)"
@@ -942,6 +874,9 @@ bash "${test_dir}/integration/test_entrypoint_secret_files.sh" "${docker_cmd}"
 
 p "Testing prefix normalization entrypoint script"
 bash "${test_dir}/integration/test_entrypoint_prefix_normalization.sh" "${docker_cmd}"
+
+p "Testing standalone predicate-routing version requirement"
+bash "${test_dir}/integration/test_standalone_nginx_version.sh" "${docker_cmd}"
 
 p "Testing signature v2 session token guard entrypoint script"
 bash "${test_dir}/integration/test_entrypoint_sigv2_session_token.sh" "${docker_cmd}"
@@ -1022,6 +957,12 @@ integration_test 4 0 0 0 "" "/b"
 p "Test API with AWS Signature V4 and prefix leading directory path on and prefix stripping on"
 integration_test 4 0 0 0 "/tostrip" "/b"
 
+# STRIP_LEADING_DIRECTORY_PATH is a regex fragment; this leg's fragment has
+# a capturing group of its own, which must not displace the named capture
+# the map binds the path remainder to (test_api.sh asserts the rewrites).
+p "Test API with AWS Signature V4, prefix leading directory path on and a capturing group in the stripped prefix"
+integration_test 4 0 0 0 "/v(1|2)" "/b"
+
 p "Testing API with AWS Signature V2 and prefix leading directory path"
 integration_test 2 0 0 0 "" "/b"
 
@@ -1077,6 +1018,7 @@ integration_test_cors
 
 integration_test_proxy_ssl
 
+integration_test_predicate_credentials
 integration_test_dynamic_credentials
 
 integration_test_secret_file_credentials
